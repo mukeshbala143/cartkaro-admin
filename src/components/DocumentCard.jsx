@@ -10,6 +10,7 @@ function isWebUrl(url) {
 
 function isImageUrl(url) {
   if (!url) return false;
+  if (url.startsWith('data:image/')) return true;
   return /\.(jpg|jpeg|png|gif|webp|svg)/i.test(url.split('?')[0]);
 }
 

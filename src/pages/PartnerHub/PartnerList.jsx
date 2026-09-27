@@ -6,7 +6,7 @@ import { Search, ChevronRight, Store, Pencil, ArrowLeft } from 'lucide-react';
 import Layout from '../../components/Layout';
 import StatusBadge from '../../components/StatusBadge';
 import { Loader, EmptyState } from '../../components/Feedback';
-import { subscribeToPartners } from '../../firebase/partnerService';
+import { subscribeToPartners, resolveImageUri } from '../../firebase/partnerService';
 import { formatDate, BUSINESS_TYPE_LABELS } from '../../utils/dateUtils';
 
 const typeFilters = [
@@ -270,13 +270,34 @@ export default function PartnerList() {
 }
 
 function LogoThumb({ logo, name, size = 36 }) {
+  const [resolvedSrc, setResolvedSrc] = useState(logo);
   const [imgError, setImgError] = useState(false);
-  const isWeb = logo && (logo.startsWith('http://') || logo.startsWith('https://') || logo.startsWith('data:') || logo.startsWith('blob:'));
 
-  if (logo && isWeb && !imgError) {
+  useEffect(() => {
+    let active = true;
+    if (logo && logo.startsWith('firestoreRef://')) {
+      resolveImageUri(logo).then((res) => {
+        if (active) setResolvedSrc(res);
+      });
+    } else {
+      setResolvedSrc(logo);
+    }
+    return () => {
+      active = false;
+    };
+  }, [logo]);
+
+  const isWeb =
+    resolvedSrc &&
+    (resolvedSrc.startsWith('http://') ||
+      resolvedSrc.startsWith('https://') ||
+      resolvedSrc.startsWith('data:') ||
+      resolvedSrc.startsWith('blob:'));
+
+  if (resolvedSrc && isWeb && !imgError) {
     return (
       <img
-        src={logo}
+        src={resolvedSrc}
         alt={name}
         onError={() => setImgError(true)}
         style={{ width: size, height: size }}

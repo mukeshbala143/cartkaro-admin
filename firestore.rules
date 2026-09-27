@@ -34,6 +34,12 @@ service cloud.firestore {
       match /adminActivity/{noteId} {
         allow read, write: if isAdmin();
       }
+
+      // Images subcollection (Base64 images uploaded by partner mobile app)
+      match /images/{imageId} {
+        allow read: if isAdmin() || request.auth != null;
+        allow write: if isAdmin() || request.auth != null;
+      }
     }
 
     // Delivery rider profiles
@@ -54,6 +60,12 @@ service cloud.firestore {
       // Admin activity log subcollection
       match /adminActivity/{noteId} {
         allow read, write: if isAdmin();
+      }
+
+      // Images subcollection
+      match /images/{imageId} {
+        allow read: if isAdmin() || request.auth != null;
+        allow write: if isAdmin() || request.auth != null;
       }
     }
 

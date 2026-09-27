@@ -32,6 +32,7 @@ import {
   Save,
   Smartphone,
   Check,
+  Sparkles,
 } from 'lucide-react';
 import Layout from '../../components/Layout';
 import SectionCard, { InfoItem, InfoGrid } from '../../components/SectionCard';
@@ -162,7 +163,8 @@ function VerificationBanner({ partner }) {
   }
 
   // pending with a "return for changes" reason
-  if (status === 'pending' && fb?.reason && fb?.actionRequired) {
+  const returnMsg = fb?.reason || partner?.returnReason || partner?.returnNote;
+  if (status === 'pending' && returnMsg && fb?.actionRequired !== false) {
     return (
       <motion.div
         initial={{ opacity: 0, y: -8 }}
@@ -181,10 +183,23 @@ function VerificationBanner({ partner }) {
           </div>
           <p className="text-sm text-warning-700">
             <span className="font-medium">Feedback sent to partner: </span>
-            {fb.reason}
+            {returnMsg}
           </p>
-          {fb.reviewedBy && (
-            <p className="text-xs text-warning-600 mt-1">
+          {Array.isArray(fb?.requestedChanges) && fb.requestedChanges.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+              <span className="text-xs font-semibold text-warning-800">Required updates:</span>
+              {fb.requestedChanges.map((item, idx) => (
+                <span
+                  key={idx}
+                  className="text-[11px] font-semibold bg-white text-warning-800 border border-warning-300 px-2.5 py-0.5 rounded-full shadow-2xs capitalize"
+                >
+                  • {item.replace(/([A-Z])/g, ' $1').toLowerCase()}
+                </span>
+              ))}
+            </div>
+          )}
+          {fb?.reviewedBy && (
+            <p className="text-xs text-warning-600 mt-1.5">
               By <strong>{fb.reviewedBy}</strong>
               {fb.updatedAt && (
                 <> · {formatDateTime(fb.updatedAt)}</>
@@ -260,8 +275,14 @@ export default function PartnerDetail() {
   const [partner, setPartner] = useState(null);
   const [loading, setLoading] = useState(true);
   const [showApprove, setShowApprove] = useState(false);
-  const [reviewAction, setReviewAction] = useState(null); // 'rejected' | 'pending' | null
+  const [reviewAction, setReviewAction] = useState(null); // 'rejected' | null
   const [reviewReason, setReviewReason] = useState('');
+  const [isReturnModalOpen, setIsReturnModalOpen] = useState(false);
+  const [returnNote, setReturnNote] = useState('');
+  const [selectedReturnItems, setSelectedReturnItems] = useState([]);
+  const [autoRejectDocs, setAutoRejectDocs] = useState(true);
+  const [submittingReturn, setSubmittingReturn] = useState(false);
+  const [returnError, setReturnError] = useState('');
   const [actionError, setActionError] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
   const [savingAction, setSavingAction] = useState(false);
@@ -577,29 +598,170 @@ export default function PartnerDetail() {
     }
   }
 
+  const returnCategoryOptions = useMemo(() => {
+    const list = [
+      { id: 'aadhaar', label: 'Aadhaar Card', isDoc: true },
+      { id: 'pan', label: 'PAN Card', isDoc: true },
+      { id: 'fssai', label: 'FSSAI Certificate', isDoc: true },
+      { id: 'gst', label: 'GST Certificate', isDoc: true },
+      { id: 'tradeLicense', label: 'Trade License', isDoc: true },
+      { id: 'cancelledCheque', label: 'Bank Cheque / Passbook', isDoc: true },
+    ];
+    if (businessType === 'medical') {
+      list.push(
+        { id: 'drugLicense', label: 'Drug License', isDoc: true },
+        { id: 'pharmacist', label: 'Pharmacist Certificate', isDoc: true }
+      );
+    }
+    list.push(
+      { id: 'photos', label: 'Store Photos', isDoc: false },
+      { id: 'branding', label: 'Store Logo / Banner', isDoc: false },
+      { id: 'address', label: 'Store Address & Location', isDoc: false },
+      { id: 'timings', label: 'Operating Schedule', isDoc: false },
+      { id: 'owner', label: 'Owner Details', isDoc: false }
+    );
+    return list;
+  }, [businessType]);
+
+  const returnPresets = [
+    {
+      label: 'Blurry Aadhaar',
+      text: 'Aadhaar Card photo is blurry or unreadable. Please upload a clear photo of both front and back sides.',
+      itemId: 'aadhaar',
+    },
+    {
+      label: 'Expired/Invalid FSSAI',
+      text: 'FSSAI Certificate has expired or does not match store details. Please upload a valid FSSAI certificate.',
+      itemId: 'fssai',
+    },
+    {
+      label: 'Unclear PAN Card',
+      text: 'PAN Card image is dark, cropped, or unreadable. Please upload a clear photo or scanned copy.',
+      itemId: 'pan',
+    },
+    {
+      label: 'Cheque Name Mismatch',
+      text: 'The account holder name on the cancelled cheque / passbook does not match the registered owner name.',
+      itemId: 'cancelledCheque',
+    },
+    {
+      label: 'Front Signboard Photo',
+      text: 'Store photos must clearly show the main entrance with signboard and interior layout.',
+      itemId: 'photos',
+    },
+    {
+      label: 'Address Details / PIN',
+      text: 'Store address is incomplete. Please include full building/street name, landmark, and valid 6-digit PIN code.',
+      itemId: 'address',
+    },
+  ];
+
+  function toggleReturnItem(itemId) {
+    setSelectedReturnItems((prev) =>
+      prev.includes(itemId) ? prev.filter((i) => i !== itemId) : [...prev, itemId]
+    );
+  }
+
+  function handleApplyPreset(preset) {
+    if (!selectedReturnItems.includes(preset.itemId)) {
+      setSelectedReturnItems((prev) => [...prev, preset.itemId]);
+    }
+    setReturnNote((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return preset.text;
+      if (trimmed.includes(preset.text)) return prev;
+      return `${trimmed}\n• ${preset.text}`;
+    });
+  }
+
+  async function handleSendReturnForChanges(e) {
+    if (e) e.preventDefault();
+    const cleanNote = returnNote.trim();
+    if (!cleanNote) {
+      setReturnError('Please write a note or feedback instructions for the partner.');
+      return;
+    }
+    setSubmittingReturn(true);
+    setReturnError('');
+
+    try {
+      const docKeysToReject = autoRejectDocs
+        ? selectedReturnItems.filter((item) =>
+            ['fssai', 'gst', 'tradeLicense', 'pan', 'aadhaar', 'drugLicense', 'pharmacist', 'cancelledCheque'].includes(item)
+          )
+        : [];
+
+      await returnPartnerForChanges(
+        partner.id,
+        cleanNote,
+        adminEmail,
+        selectedReturnItems,
+        docKeysToReject
+      );
+
+      const itemsDesc = selectedReturnItems.length ? ` (Flagged: ${selectedReturnItems.join(', ')})` : '';
+      await addAdminNote(
+        partner.id,
+        'returned_for_changes',
+        `Returned for changes: "${cleanNote}"${itemsDesc}`,
+        adminEmail
+      );
+
+      // Optimistic update
+      setPartner((prev) => {
+        const updatedReview = { ...(prev?.legalDocuments?.reviewStatus || {}) };
+        docKeysToReject.forEach((k) => { updatedReview[k] = 'rejected'; });
+        return {
+          ...prev,
+          verificationStatus: 'pending',
+          status: 'pending',
+          canEditApplication: true,
+          returnReason: cleanNote,
+          verificationFeedback: {
+            status: 'returned_for_changes',
+            reason: cleanNote,
+            notes: cleanNote,
+            actionRequired: true,
+            action: 'edit_and_resubmit',
+            requestedChanges: selectedReturnItems,
+            reviewedBy: adminEmail,
+            updatedAt: new Date().toISOString(),
+          },
+          legalDocuments: {
+            ...prev?.legalDocuments,
+            reviewStatus: updatedReview,
+          },
+        };
+      });
+
+      setActionSuccess(`Application returned to ${partner.businessDetails?.businessName || 'partner'} with feedback note. Partner app is now in Edit Mode.`);
+      setIsReturnModalOpen(false);
+      setReturnNote('');
+      setSelectedReturnItems([]);
+      setReturnError('');
+    } catch (err) {
+      setReturnError(err.message || 'Failed to send note to partner.');
+    } finally {
+      setSubmittingReturn(false);
+    }
+  }
+
   async function handleReviewAction() {
     if (!reviewReason.trim()) {
-      setActionError('Enter a clear reason for the partner before continuing.');
+      setActionError('Enter a clear rejection reason for the partner before continuing.');
       return;
     }
     setSavingAction(true);
     try {
-      const isRejected = reviewAction === 'rejected';
       const reason = reviewReason.trim();
-      if (isRejected) {
-        await rejectPartner(partner.id, reason, adminEmail);
-        await addAdminNote(partner.id, 'rejected', reason, adminEmail);
-        setActionSuccess('Partner has been rejected. They will see your reason and an "Edit & Resubmit" button in the app.');
-      } else {
-        await returnPartnerForChanges(partner.id, reason, adminEmail);
-        await addAdminNote(partner.id, 'returned_for_changes', reason, adminEmail);
-        setActionSuccess('Application returned for changes. The partner can now edit and resubmit.');
-      }
+      await rejectPartner(partner.id, reason, adminEmail);
+      await addAdminNote(partner.id, 'rejected', reason, adminEmail);
+      setActionSuccess('Partner has been rejected. They will see your reason and an "Edit & Resubmit" button in the app.');
       setReviewAction(null);
       setReviewReason('');
       setActionError('');
     } catch (error) {
-      setActionError(error.message || 'Could not save the verification decision. Please try again.');
+      setActionError(error.message || 'Could not save the rejection decision. Please try again.');
     } finally {
       setSavingAction(false);
     }
@@ -1293,7 +1455,12 @@ export default function PartnerDetail() {
               Approve Partner
             </button>
             <button
-              onClick={() => { setActionError(''); setActionSuccess(''); setReviewAction('pending'); }}
+              onClick={() => {
+                setActionError('');
+                setActionSuccess('');
+                setReturnError('');
+                setIsReturnModalOpen(true);
+              }}
               disabled={partner.verificationStatus === 'approved'}
               className="flex-1 flex items-center justify-center gap-2 bg-warning-500 hover:bg-warning-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-display font-semibold py-3 rounded-xl shadow-soft transition-all"
             >

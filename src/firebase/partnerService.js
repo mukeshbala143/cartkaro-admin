@@ -144,9 +144,18 @@ function normaliseDraft(raw, docId = '', sourceCollection = 'businesses') {
         ? Boolean(raw.canEditApplication)
         : verificationStatus !== 'approved',
     rejectReason: raw.rejectReason || '',
-    verificationFeedback: raw.verificationFeedback || (raw.rejectReason ? {
+    returnReason: raw.returnReason || raw.returnNote || raw.adminFeedback || '',
+    verificationFeedback: raw.verificationFeedback || (raw.returnReason || raw.returnNote || raw.adminFeedback ? {
+      status: 'returned_for_changes',
+      reason: raw.returnReason || raw.returnNote || raw.adminFeedback,
+      notes: raw.returnReason || raw.returnNote || raw.adminFeedback,
+      actionRequired: true,
+      action: 'edit_and_resubmit',
+      reviewedBy: raw.reviewedBy || '',
+    } : raw.rejectReason ? {
       status: 'rejected',
       reason: raw.rejectReason,
+      notes: raw.rejectReason,
       actionRequired: true,
       action: 'edit_and_resubmit',
       reviewedBy: raw.reviewedBy || '',
@@ -388,6 +397,108 @@ async function getPartnerDocRef(partnerId) {
 }
 
 // ---------------------------------------------------------------------------
+// Image Resolving Helper (resolves firestoreRef:// URLs to base64 data URIs)
+// ---------------------------------------------------------------------------
+const imageUriCache = new Map();
+
+export async function resolveImageUri(uri) {
+  if (!uri || typeof uri !== 'string') return uri;
+  if (!uri.startsWith('firestoreRef://')) return uri;
+  if (imageUriCache.has(uri)) return imageUriCache.get(uri);
+
+  try {
+    const cleanPath = uri.replace('firestoreRef://', '');
+    const parts = cleanPath.split('/').filter(Boolean);
+    // Expected: ['businesses', partnerId, 'images', imageId]
+    if (parts.length >= 4 && db) {
+      const col = parts[0];
+      const partnerId = parts[1];
+      const subCol = parts[2];
+      const imgId = parts.slice(3).join('/');
+      const imgDocRef = doc(db, col, partnerId, subCol, imgId);
+      const snap = await getDoc(imgDocRef);
+      if (snap.exists()) {
+        const dData = snap.data();
+        if (dData.base64) {
+          const mime = dData.mimeType || 'image/jpeg';
+          const dataUri = `data:${mime};base64,${dData.base64}`;
+          imageUriCache.set(uri, dataUri);
+          return dataUri;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[partnerService] Failed to resolve single imageUri:', uri, err);
+  }
+  return uri;
+}
+
+export async function resolvePartnerImages(partner) {
+  if (!partner || !partner.id || !db) return partner;
+
+  const col = partner._collection || 'businesses';
+  try {
+    // 1. Fetch all docs in businesses/{partnerId}/images subcollection
+    const imgSnap = await getDocs(collection(db, col, partner.id, 'images'));
+    if (imgSnap.empty) return partner;
+
+    const map = new Map();
+    imgSnap.docs.forEach((d) => {
+      const dData = d.data();
+      if (dData.base64) {
+        const mime = dData.mimeType || 'image/jpeg';
+        const dataUri = `data:${mime};base64,${dData.base64}`;
+        map.set(`firestoreRef://${col}/${partner.id}/images/${d.id}`, dataUri);
+        map.set(d.id, dataUri);
+        imageUriCache.set(`firestoreRef://${col}/${partner.id}/images/${d.id}`, dataUri);
+      }
+    });
+
+    const replaceRef = (val) => {
+      if (!val || typeof val !== 'string') return val;
+      if (val.startsWith('firestoreRef://')) {
+        if (map.has(val)) return map.get(val);
+        const fileName = val.split('/').pop();
+        if (map.has(fileName)) return map.get(fileName);
+      }
+      return val;
+    };
+
+    return {
+      ...partner,
+      ownerDetails: {
+        ...partner.ownerDetails,
+        profilePhoto: replaceRef(partner.ownerDetails?.profilePhoto),
+      },
+      businessDetails: {
+        ...partner.businessDetails,
+        logo: replaceRef(partner.businessDetails?.logo),
+        banner: replaceRef(partner.businessDetails?.banner),
+        businessPhotos: (partner.businessDetails?.businessPhotos || []).map(replaceRef),
+      },
+      legalDocuments: {
+        ...partner.legalDocuments,
+        fssaiCertUrl: replaceRef(partner.legalDocuments?.fssaiCertUrl),
+        gstCertUrl: replaceRef(partner.legalDocuments?.gstCertUrl),
+        tradeLicenseUrl: replaceRef(partner.legalDocuments?.tradeLicenseUrl),
+        panCardUrl: replaceRef(partner.legalDocuments?.panCardUrl),
+        aadhaarCardUrl: replaceRef(partner.legalDocuments?.aadhaarCardUrl),
+        drugLicenseUrl: replaceRef(partner.legalDocuments?.drugLicenseUrl),
+        pharmacistCertUrl: replaceRef(partner.legalDocuments?.pharmacistCertUrl),
+        cancelledChequeUrl: replaceRef(partner.legalDocuments?.cancelledChequeUrl),
+      },
+      bankDetails: {
+        ...partner.bankDetails,
+        cancelledChequeUrl: replaceRef(partner.bankDetails?.cancelledChequeUrl),
+      },
+    };
+  } catch (err) {
+    console.warn('[partnerService] resolvePartnerImages error:', err);
+    return partner;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // ONE-TIME READS
 // ---------------------------------------------------------------------------
 
@@ -436,7 +547,8 @@ export async function fetchPartnerById(partnerId) {
   try {
     const { snap, collection: col } = await getPartnerDocRef(partnerId);
     if (snap && snap.exists()) {
-      return normaliseDraft(snap.data(), snap.id, col);
+      const norm = normaliseDraft(snap.data(), snap.id, col);
+      return await resolvePartnerImages(norm);
     }
     return null;
   } catch (err) {
@@ -517,17 +629,35 @@ export function subscribeToPartner(partnerId, callback) {
 
   const unsubBusiness = onSnapshot(
     bRef,
-    (snap) => {
+    async (snap) => {
       if (snap.exists()) {
-        callback(normaliseDraft(snap.data(), snap.id, 'businesses'));
+        const norm = normaliseDraft(snap.data(), snap.id, 'businesses');
+        callback(norm);
+        try {
+          const withImages = await resolvePartnerImages(norm);
+          callback(withImages);
+        } catch (imgErr) {
+          console.warn('[partnerService] Failed to resolve images for partner:', partnerId, imgErr);
+        }
       } else {
         // Fallback to registration_drafts if businesses doc doesn't exist
         if (!unsubDraft) {
           const dRef = doc(db, 'registration_drafts', partnerId);
           unsubDraft = onSnapshot(
             dRef,
-            (dSnap) => {
-              callback(dSnap.exists() ? normaliseDraft(dSnap.data(), dSnap.id, 'registration_drafts') : null);
+            async (dSnap) => {
+              if (dSnap.exists()) {
+                const norm = normaliseDraft(dSnap.data(), dSnap.id, 'registration_drafts');
+                callback(norm);
+                try {
+                  const withImages = await resolvePartnerImages(norm);
+                  callback(withImages);
+                } catch (imgErr) {
+                  console.warn('[partnerService] Failed to resolve images for draft partner:', partnerId, imgErr);
+                }
+              } else {
+                callback(null);
+              }
             },
             (err) => {
               console.warn('[partnerService] subscribeToPartner (draft) error:', err.message);
@@ -591,37 +721,72 @@ export async function approvePartner(partnerId, reviewedBy = '') {
   });
 }
 
-export async function setPartnerVerification(partnerId, status, reason, reviewedBy = '') {
+export async function setPartnerVerification(
+  partnerId,
+  status,
+  reason,
+  reviewedBy = '',
+  requestedChanges = [],
+  markDocsRejected = []
+) {
   if (!['pending', 'rejected'].includes(status)) {
     throw new Error('Unsupported verification status.');
   }
   const cleanReason = (reason || '').trim();
   if (!cleanReason) {
-    throw new Error('A reason is required before returning or rejecting an application.');
+    throw new Error('A reason or feedback note is required before returning or rejecting an application.');
   }
 
+  const isReturn = status === 'pending';
+
   const update = {
-    status: status,
-    approvalStatus: status,
-    verificationStatus: status,
+    status: isReturn ? 'pending' : 'rejected',
+    approvalStatus: isReturn ? 'pending' : 'rejected',
+    verificationStatus: isReturn ? 'pending' : 'rejected',
     isApproved: false,
     isLive: false,
     canEditApplication: true,
     rejectReason: status === 'rejected' ? cleanReason : '',
+    returnReason: isReturn ? cleanReason : '',
+    returnNote: isReturn ? cleanReason : '',
+    adminFeedback: cleanReason,
+    changesRequested: requestedChanges || [],
     reviewedBy: reviewedBy || '',
     verificationFeedback: {
-      status,
+      status: isReturn ? 'returned_for_changes' : 'rejected',
       reason: cleanReason,
+      notes: cleanReason,
       actionRequired: true,
       action: 'edit_and_resubmit',
+      requestedChanges: requestedChanges || [],
       reviewedBy: reviewedBy || '',
     },
   };
 
+  // If specific docs were selected for correction, mark them rejected
+  if (Array.isArray(markDocsRejected) && markDocsRejected.length > 0) {
+    markDocsRejected.forEach((docKey) => {
+      update[`documentReviewStatus.${docKey}`] = 'rejected';
+      update[`documents.${docKey}.status`] = 'rejected';
+    });
+  }
+
   if (!isFirebaseConfigured || !db) {
-    demoPartners = demoPartners.map((p) =>
-      p.id === partnerId ? { ...p, ...update } : p
-    );
+    demoPartners = demoPartners.map((p) => {
+      if (p.id !== partnerId) return p;
+      const reviewStatus = { ...(p.legalDocuments?.reviewStatus || {}) };
+      if (Array.isArray(markDocsRejected)) {
+        markDocsRejected.forEach((k) => { reviewStatus[k] = 'rejected'; });
+      }
+      return {
+        ...p,
+        ...update,
+        legalDocuments: {
+          ...p.legalDocuments,
+          reviewStatus,
+        },
+      };
+    });
     return Promise.resolve();
   }
 
@@ -638,8 +803,8 @@ export function rejectPartner(partnerId, rejectReason, reviewedBy) {
   return setPartnerVerification(partnerId, 'rejected', rejectReason, reviewedBy);
 }
 
-export function returnPartnerForChanges(partnerId, reason, reviewedBy) {
-  return setPartnerVerification(partnerId, 'pending', reason, reviewedBy);
+export function returnPartnerForChanges(partnerId, reason, reviewedBy, requestedChanges = [], markDocsRejected = []) {
+  return setPartnerVerification(partnerId, 'pending', reason, reviewedBy, requestedChanges, markDocsRejected);
 }
 
 /**
